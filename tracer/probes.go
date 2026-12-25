@@ -229,9 +229,17 @@ func (c *ProbeContext) LoadProbeUnwinders(
 	if perCPURecordsKp == nil {
 		return fmt.Errorf("per_cpu_records_kp map not available")
 	}
+	traceCacheTmp := c.maps["trace_cache_tmp"]
+	if traceCacheTmp == nil {
+		return fmt.Errorf("trace_cache_tmp map not available")
+	}
+	traceCacheTmpKp := c.maps["trace_cache_tmp_kp"]
+	if traceCacheTmpKp == nil {
+		return fmt.Errorf("trace_cache_tmp_kp map not available")
+	}
 	return loadProbeUnwinders(coll, ebpfProgs, kprobeProgs, progs,
 		bpfVerifierLogLevel, c.maxConcurrentProgLoads, perfProgs.FD(), perCPURecords.FD(),
-		perCPURecordsKp)
+		perCPURecordsKp, traceCacheTmp.FD(), traceCacheTmpKp)
 }
 
 // CollectTrampolineRef describes what an external probe's eBPF entry program needs
