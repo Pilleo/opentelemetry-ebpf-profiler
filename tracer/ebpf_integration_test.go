@@ -33,6 +33,7 @@ import (
 	"go.opentelemetry.io/ebpf-profiler/metrics"
 	"go.opentelemetry.io/ebpf-profiler/probes/heap"
 	pm "go.opentelemetry.io/ebpf-profiler/processmanager"
+	"go.opentelemetry.io/ebpf-profiler/reporter/samples"
 	"go.opentelemetry.io/ebpf-profiler/rlimit"
 	"go.opentelemetry.io/ebpf-profiler/support"
 	"go.opentelemetry.io/ebpf-profiler/tracer"
@@ -377,6 +378,127 @@ func TestAllTracers(t *testing.T) {
 				require.NoError(t, heapProbe.Unload())
 			}()
 		})
+	}
+}
+
+type tracepointTrampolineTestProbe struct {
+	ref   *tracer.CollectTrampolineRef
+	found chan tracepointObserved
+}
+
+type tracepointObserved struct {
+	contextValues []uint64
+	pid           int
+}
+
+func (p *tracepointTrampolineTestProbe) Load(_ context.Context, _ tracer.ProbeRegistrar, probeCtx *tracer.ProbeContext) error {
+	meta := &samples.TypeMetadata{
+		SampleTypes: []samples.SampleType{{Type: "events", Unit: "count"}},
+		AppendValues: func(dst []int64, meta *samples.TraceEventMeta) []int64 {
+			if p.found != nil && meta != nil && len(meta.ContextValues) > 0 {
+				select {
+				case p.found <- tracepointObserved{
+					contextValues: slices.Clone(meta.ContextValues),
+					pid:           int(meta.PID),
+				}:
+				default:
+				}
+			}
+			return samples.AppendFirstContextValue(dst, meta)
+		},
+	}
+	ref, err := probeCtx.RegisterCollectTrampoline(meta, tracer.ProbeTracepoint)
+	if err != nil {
+		return err
+	}
+	p.ref = ref
+	return nil
+}
+
+func (p *tracepointTrampolineTestProbe) Unload() error {
+	if p.ref != nil {
+		return p.ref.Close()
+	}
+	return nil
+}
+
+func TestTracepointCollectTrampoline(t *testing.T) {
+	const sentinel uint64 = 0x1122334455667788
+	found := make(chan tracepointObserved, 16)
+
+	ctx, cancel := context.WithCancel(t.Context())
+	defer cancel()
+
+	tr, err := tracer.NewTracer(ctx, &tracer.Config{
+		Intervals:              &mockIntervals{},
+		InterpretersConfig:     interpreterconfig.AllInterpreters(),
+		SamplesPerSecond:       20,
+		ProbabilisticInterval:  100,
+		ProbabilisticThreshold: 100,
+	})
+	require.NoError(t, err)
+	defer tr.Close()
+
+	probe := &tracepointTrampolineTestProbe{found: found}
+	require.NoError(t, tr.Enable(ctx, probe))
+	require.NotNil(t, probe.ref)
+	require.NotNil(t, probe.ref.CtxMap)
+	defer func() {
+		require.NoError(t, probe.Unload())
+	}()
+
+	coll, err := support.LoadCollectionSpec()
+	require.NoError(t, err)
+	const callerName = "tracepoint_integration__collect_trampoline"
+	callerSpec, ok := coll.Programs[callerName]
+	if !ok {
+		t.Logf("%s not present (build with -tags integration_ebpf for end-to-end tail-call check); verifier load passed", callerName)
+		return
+	}
+
+	require.NoError(t, tr.StartMapMonitors(ctx))
+	// Start the PID event processor so user-space PIDs are registered in
+	// pid_page_to_mapping_info and unwind_trace_ctx executes tp_unwind_native.
+	tr.StartPIDEventProcessor(ctx)
+
+	restoreRlimit, err := rlimit.MaximizeMemlock()
+	require.NoError(t, err)
+	defer restoreRlimit()
+
+	tcMap, err := cebpf.NewMap(coll.Maps["test_tp_tailcall"])
+	require.NoError(t, err)
+	defer tcMap.Close()
+
+	require.NoError(t, probe.ref.InsertInto(tcMap, 0))
+	require.NoError(t, tracer.RewriteMaps(coll, map[string]*cebpf.Map{
+		"test_tp_tailcall":  tcMap,
+		"test_tp_ext_value": probe.ref.CtxMap,
+	}))
+
+	prog, err := cebpf.NewProgram(callerSpec)
+	require.NoError(t, err)
+	defer prog.Close()
+
+	tpLink, err := link.Tracepoint("sched", "sched_switch", prog, nil)
+	require.NoError(t, err)
+	defer func() {
+		require.NoError(t, tpLink.Close())
+	}()
+
+	deadline := time.After(5 * time.Second)
+	for {
+		forceContextSwitch()
+		select {
+		case obs := <-found:
+			if slices.Contains(obs.contextValues, sentinel) {
+				t.Logf("received tracepoint tail-call trace with sentinel %#x (pid=%d)", sentinel, obs.pid)
+				return
+			}
+		case <-deadline:
+			t.Fatalf("timed out waiting for unwound tracepoint tail-call trace with sentinel %#x", sentinel)
+		default:
+			time.Sleep(50 * time.Millisecond)
+		}
 	}
 }
 

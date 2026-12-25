@@ -78,3 +78,31 @@ int raw_tracepoint_integration__node_tc_record(struct bpf_raw_tracepoint_args *c
   }
   return record == (const void *)ctx->args[1] ? NODE_TC_TEST_EXPECTED : NODE_TC_TEST_OTHER;
 }
+
+// Test-only maps for end-to-end ProbeTracepoint tail-call verification.
+// Compiled exclusively into tracer_integration.ebpf.<arch> (-tags integration_ebpf).
+struct {
+  __uint(type, BPF_MAP_TYPE_PROG_ARRAY);
+  __uint(max_entries, 1);
+  __type(key, u32);
+  __type(value, u32);
+} test_tp_tailcall SEC(".maps");
+
+struct {
+  __uint(type, BPF_MAP_TYPE_PERCPU_ARRAY);
+  __uint(max_entries, 1);
+  __type(key, int);
+  __type(value, u64);
+} test_tp_ext_value SEC(".maps");
+
+SEC("tracepoint/integration/collect_trampoline")
+int tracepoint_integration__collect_trampoline(void *ctx)
+{
+  int key    = 0;
+  u64 *value = bpf_map_lookup_elem(&test_tp_ext_value, &key);
+  if (value) {
+    *value = 0x1122334455667788ULL;
+  }
+  bpf_tail_call(ctx, &test_tp_tailcall, 0);
+  return 0;
+}

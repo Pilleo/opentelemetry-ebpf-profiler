@@ -131,7 +131,7 @@ func TestInitializeMapsAndProgramsCleansUpOnFailure(t *testing.T) {
 	// initialization did not add to the count.
 	before := countBPFObjects(t)
 	ebpfMaps, ebpfProgs, _, err := initializeMapsAndPrograms(kmod, cfg,
-		&pm.OriginRegistry{}, &SysConfigVars{})
+		&pm.OriginRegistry{}, buildTailCallProgs(cfg), &SysConfigVars{})
 	require.ErrorContains(t, err, "failed to load unwinder eBPF programs")
 	require.Nil(t, ebpfMaps)
 	require.Nil(t, ebpfProgs)
