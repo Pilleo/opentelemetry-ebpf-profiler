@@ -139,10 +139,6 @@ struct trace_events_t {
 // sent again and the cached id is used instead. Either way the id is written
 // to generic_params, which the gadget reads after the tail call returns.
 
-typedef struct GenericParam {
-  u64 correlation_id;
-} GenericParam;
-
 struct generic_params_t {
   __uint(type, BPF_MAP_TYPE_PERCPU_ARRAY);
   __type(key, u32);
@@ -156,6 +152,17 @@ struct trace_cache_tmp_t {
   __type(value, TraceCache);
   __uint(max_entries, 1);
 } trace_cache_tmp SEC(".maps");
+
+// trace_cache_tmp_kp is a second per-CPU TraceCache scratch buffer used by the
+// probe unwinder. At load time probeUnwinderJobs repoints its trace_cache_tmp
+// references to this map so an NMI/perf sample interrupting an in-flight uprobe
+// unwind cannot overwrite the pending dedup cache key.
+struct trace_cache_tmp_kp_t {
+  __uint(type, BPF_MAP_TYPE_PERCPU_ARRAY);
+  __type(key, int);
+  __type(value, TraceCache);
+  __uint(max_entries, 1);
+} trace_cache_tmp_kp SEC(".maps");
 
 struct trace_cache_zero_t {
   __uint(type, BPF_MAP_TYPE_ARRAY);
@@ -516,12 +523,12 @@ static EBPF_INLINE void maybe_add_golang_labels(PerCPURecord *record)
 }
 
 // dedup_trace looks up trace's stack in stack_cache2correlation_id (see
-// above) and writes its correlation id to generic_params. It sets *send to
-// false when the stack was already sent. On a miss, it returns the key that
-// the caller must cache once the trace is actually sent: caching a trace
-// that is then lost would hand an id without frames to every later hit.
-// Traces without a single context value (the id) are left alone: in IG
-// every trace comes from an external probe.
+// above). On a hit, it sets *send to false and writes the cached correlation
+// id to generic_params. On a miss, it returns the key that the caller must
+// cache (and publish via generic_params) once the trace is actually sent; on
+// ringbuf drop the caller writes 0 so callers never observe a stale per-CPU
+// correlation id. Traces without a single context value (the id) are left
+// alone: in IG every trace comes from an external probe.
 static EBPF_INLINE TraceCache *dedup_trace(Trace *trace, bool *send)
 {
   *send = true;
@@ -557,15 +564,12 @@ static EBPF_INLINE TraceCache *dedup_trace(Trace *trace, bool *send)
       *ctx_id = 1;
     }
   }
-  u64 id    = *ctx_id;
   u64 *seen = bpf_map_lookup_elem(&stack_cache2correlation_id, key);
   if (seen) {
-    id    = *seen;
     *send = false;
-    key   = NULL;
+    set_generic_param(*seen);
+    return NULL;
   }
-  GenericParam param = {.correlation_id = id};
-  bpf_map_update_elem(&generic_params, &key0, &param, BPF_ANY);
   return key;
 }
 
@@ -625,6 +629,9 @@ static EBPF_INLINE int unwind_stop(struct pt_regs *ctx)
   if (filter_error_frames) {
     if (trace->num_frames == 1 && trace->kernel_frame_end == 0 && state->unwind_error) {
       // Trace dropped instead of sent.
+      if (trace->context_value_end == sizeof(u64)) {
+        set_generic_param(0);
+      }
       return 0;
     }
   }
@@ -642,9 +649,14 @@ static EBPF_INLINE int unwind_stop(struct pt_regs *ctx)
   // Thread context overrides both IDs from maybe_add_otel_span_trace_id unless
   // both thread context IDs are zero.
   maybe_add_thread_context_info(trace);
-  if (record_send(record) && cache_key) {
-    u64 id = *(u64 *)trace->variable_data;
-    bpf_map_update_elem(&stack_cache2correlation_id, cache_key, &id, BPF_ANY);
+  bool sent = record_send(record);
+  if (cache_key) {
+    u64 id = 0;
+    if (sent) {
+      id = *(u64 *)trace->variable_data;
+      bpf_map_update_elem(&stack_cache2correlation_id, cache_key, &id, BPF_ANY);
+    }
+    set_generic_param(id);
   }
 
   return 0;
