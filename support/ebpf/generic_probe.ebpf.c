@@ -9,6 +9,10 @@ BPF_RODATA_VAR(u16, origin_id_probe, 0)
 // value is non-NULL.
 static EBPF_INLINE int probe__generic(struct pt_regs *ctx, const u64 *value)
 {
+  if (value) {
+    set_generic_param(0);
+  }
+
   u32 pid          = 0;
   u32 tid          = 0;
   u64 group_leader = 0;
@@ -59,6 +63,7 @@ int kprobe__external(struct pt_regs *ctx)
   int key    = 0;
   u64 *value = bpf_map_lookup_elem(&ext_probe_value, &key);
   if (!value) {
+    set_generic_param(0);
     DEBUG_PRINT("Failed to read value from ext_probe_value");
     return 0;
   }
@@ -72,6 +77,7 @@ int perf_event__external(struct bpf_perf_event_data *ctx)
   int key    = 0;
   u64 *value = bpf_map_lookup_elem(&ext_probe_value, &key);
   if (!value) {
+    set_generic_param(0);
     DEBUG_PRINT("Failed to read value from ext_probe_value");
     return 0;
   }

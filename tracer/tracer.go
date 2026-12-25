@@ -564,12 +564,14 @@ func initializeMapsAndPrograms(kmod *kallsyms.Module, cfg *Config, origins *pm.O
 	}
 
 	// Load the tail call destinations so custom probes can use it.
-	// probeUnwinderJobs repoints the probe unwinder's per_cpu_records references
-	// to per_cpu_records_kp so a perf sampler can't clobber an in-flight uprobe unwind;
-	// the perf unwinder keeps per_cpu_records.
+	// probeUnwinderJobs repoints the probe unwinder's per_cpu_records and
+	// trace_cache_tmp references to per_cpu_records_kp and trace_cache_tmp_kp
+	// so a perf sampler can't clobber an in-flight uprobe unwind;
+	// the perf unwinder keeps per_cpu_records and trace_cache_tmp.
 	probeJobs, err = probeUnwinderJobs(coll, ebpfMaps["kprobe_progs"], tailCallProgs,
 		ebpfMaps["perf_progs"].FD(), ebpfMaps["per_cpu_records"].FD(),
-		ebpfMaps["per_cpu_records_kp"])
+		ebpfMaps["per_cpu_records_kp"], ebpfMaps["trace_cache_tmp"].FD(),
+		ebpfMaps["trace_cache_tmp_kp"])
 	if err != nil {
 		return nil, nil, nil, fmt.Errorf("failed to prepare kprobe eBPF programs: %v", err)
 	}
@@ -952,9 +954,10 @@ func loadProbeUnwinders(coll *cebpf.CollectionSpec, ebpfProgs map[string]*cebpf.
 	tailcallMap *cebpf.Map, progs []ProgLoaderHelper,
 	bpfVerifierLogLevel uint32, maxConcurrentLoads int, perfTailCallMapFD int,
 	perCPURecordsFD int, perCPURecordsKprobeMap *cebpf.Map,
+	traceCacheTmpFD int, traceCacheTmpKprobeMap *cebpf.Map,
 ) error {
 	jobs, err := probeUnwinderJobs(coll, tailcallMap, progs, perfTailCallMapFD,
-		perCPURecordsFD, perCPURecordsKprobeMap)
+		perCPURecordsFD, perCPURecordsKprobeMap, traceCacheTmpFD, traceCacheTmpKprobeMap)
 	if err != nil {
 		return err
 	}
@@ -966,6 +969,7 @@ func loadProbeUnwinders(coll *cebpf.CollectionSpec, ebpfProgs map[string]*cebpf.
 func probeUnwinderJobs(coll *cebpf.CollectionSpec, tailcallMap *cebpf.Map,
 	progs []ProgLoaderHelper, perfTailCallMapFD int,
 	perCPURecordsFD int, perCPURecordsKprobeMap *cebpf.Map,
+	traceCacheTmpFD int, traceCacheTmpKprobeMap *cebpf.Map,
 ) ([]progEntry, error) {
 	jobs := make([]progEntry, 0, len(progs))
 	for _, unwindProg := range progs {
@@ -993,6 +997,14 @@ func probeUnwinderJobs(coll *cebpf.CollectionSpec, tailcallMap *cebpf.Map,
 			for _, ins := range recInsns {
 				if err := progSpec.Instructions[ins].AssociateMap(perCPURecordsKprobeMap); err != nil {
 					return nil, fmt.Errorf("failed to rewrite per_cpu_records ptr: %v", err)
+				}
+			}
+
+			// Repoint trace_cache_tmp to the probe unwinder's own scratch map.
+			cacheInsns := progArrayReferences(traceCacheTmpFD, progSpec.Instructions)
+			for _, ins := range cacheInsns {
+				if err := progSpec.Instructions[ins].AssociateMap(traceCacheTmpKprobeMap); err != nil {
+					return nil, fmt.Errorf("failed to rewrite trace_cache_tmp ptr: %v", err)
 				}
 			}
 		}

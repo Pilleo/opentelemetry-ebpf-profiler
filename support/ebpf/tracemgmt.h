@@ -469,6 +469,13 @@ static inline EBPF_INLINE PerCPURecord *record_get(void)
   return bpf_map_lookup_elem(&per_cpu_records, &key0);
 }
 
+static inline EBPF_INLINE void set_generic_param(u64 correlation_id)
+{
+  u32 key0           = 0;
+  GenericParam param = {.correlation_id = correlation_id};
+  bpf_map_update_elem(&generic_params, &key0, &param, BPF_ANY);
+}
+
 // Release the claim taken by record_acquire(); atomic decrement, no-op in
 // the coredump build.
 static inline EBPF_INLINE void record_release(PerCPURecord *record)
