@@ -13,6 +13,7 @@ import (
 	"go.opentelemetry.io/ebpf-profiler/kallsyms"
 	pm "go.opentelemetry.io/ebpf-profiler/processmanager"
 	"go.opentelemetry.io/ebpf-profiler/reporter/samples"
+	"go.opentelemetry.io/ebpf-profiler/rlimit"
 	"go.opentelemetry.io/ebpf-profiler/support"
 )
 
@@ -26,6 +27,17 @@ type ProbeContext struct {
 	reg              ProbeRegistrar
 	// maxConcurrentProgLoads caps how many eBPF programs are verified at once.
 	maxConcurrentProgLoads int
+	// bpfVerifierLogLevel is the tracer's configured verifier log level.
+	bpfVerifierLogLevel uint32
+	// loadTracepointTrampoline lazily initializes tp_progs / tracepoint unwinders
+	// and loads the tracepoint trampoline under the tracer's lifecycle and rlimit locks.
+	loadTracepointTrampoline func(
+		coll *cebpf.CollectionSpec,
+		ctxMapName string,
+		ebpfProgs map[string]*cebpf.Program,
+		loader []ProgLoaderHelper,
+		registerOrigin func() error,
+	) (*cebpf.Map, error)
 }
 
 // CollectionSpecWith returns a filtered CollectionSpec built from the tracer's embedded
@@ -151,28 +163,10 @@ func (c *ProbeContext) applySystemVars(coll *cebpf.CollectionSpec) error {
 // merged with probeMaps; probe map names must not shadow tracer-owned map names.
 // Only maps actually referenced by the probe's programs are rewritten; tracer-internal
 // maps that the probe does not use are silently skipped.
-func (c *ProbeContext) RewriteMaps(coll *cebpf.CollectionSpec, probeMaps map[string]*cebpf.Map) error {
-	// Build pool: shared tracer maps plus probe-specific maps.
-	// .rodata.var is excluded: each probe creates its own isolated RODATA map
-	// in LoadProbeUnwinders so that probe-specific variables (e.g. origin_id_probe)
-	// are not clobbered by the main tracer's copy.
-	pool := make(map[string]*cebpf.Map, len(c.maps)+len(probeMaps))
-	for k, v := range c.maps {
-		if k == ".rodata.var" {
-			continue
-		}
-		pool[k] = v
-	}
-	for k, v := range probeMaps {
-		if _, exists := pool[k]; exists {
-			return fmt.Errorf("probe map %q conflicts with a tracer-owned map", k)
-		}
-		pool[k] = v
-	}
-
-	// Filter pool to only maps referenced by at least one probe program.
-	// Scanning instruction references directly avoids calling AssociateMap before
-	// rewriteMaps does its own pass, which would corrupt the reference metadata.
+// referencedMaps returns the subset of pool referenced by any program in coll.
+// Scanning instruction references directly avoids calling AssociateMap before
+// rewriteMaps does its own pass, which would corrupt the reference metadata.
+func referencedMaps(coll *cebpf.CollectionSpec, pool map[string]*cebpf.Map) map[string]*cebpf.Map {
 	toRewrite := make(map[string]*cebpf.Map, len(pool))
 	for name, m := range pool {
 	outer:
@@ -185,8 +179,33 @@ func (c *ProbeContext) RewriteMaps(coll *cebpf.CollectionSpec, probeMaps map[str
 			}
 		}
 	}
+	return toRewrite
+}
 
-	return rewriteMaps(coll, toRewrite)
+func rewriteProbeMaps(coll *cebpf.CollectionSpec, baseMaps, probeMaps map[string]*cebpf.Map) error {
+	// Build pool: shared tracer maps plus probe-specific maps.
+	// .rodata.var is excluded: each probe creates its own isolated RODATA map
+	// in LoadProbeUnwinders so that probe-specific variables (e.g. origin_id_probe)
+	// are not clobbered by the main tracer's copy.
+	pool := make(map[string]*cebpf.Map, len(baseMaps)+len(probeMaps))
+	for k, v := range baseMaps {
+		if k == ".rodata.var" {
+			continue
+		}
+		pool[k] = v
+	}
+	for k, v := range probeMaps {
+		if _, exists := pool[k]; exists {
+			return fmt.Errorf("probe map %q conflicts with a tracer-owned map", k)
+		}
+		pool[k] = v
+	}
+
+	return rewriteMaps(coll, referencedMaps(coll, pool))
+}
+
+func (c *ProbeContext) RewriteMaps(coll *cebpf.CollectionSpec, probeMaps map[string]*cebpf.Map) error {
+	return rewriteProbeMaps(coll, c.maps, probeMaps)
 }
 
 // LoadProbeUnwinders loads the eBPF programs described by progs into the kernel,
@@ -199,6 +218,28 @@ func (c *ProbeContext) LoadProbeUnwinders(
 	ebpfProgs map[string]*cebpf.Program,
 	progs []ProgLoaderHelper,
 	bpfVerifierLogLevel uint32,
+) error {
+	kprobeProgs := c.maps["kprobe_progs"]
+	if kprobeProgs == nil {
+		return fmt.Errorf("kprobe_progs map not available")
+	}
+	perCPURecordsKp := c.maps["per_cpu_records_kp"]
+	if perCPURecordsKp == nil {
+		return fmt.Errorf("per_cpu_records_kp map not available")
+	}
+	return c.loadProbeUnwindersWithTarget(coll, ebpfProgs, progs, bpfVerifierLogLevel,
+		kprobeProgs, perCPURecordsKp, cebpf.Kprobe, "kprobe")
+}
+
+func (c *ProbeContext) loadProbeUnwindersWithTarget(
+	coll *cebpf.CollectionSpec,
+	ebpfProgs map[string]*cebpf.Program,
+	progs []ProgLoaderHelper,
+	bpfVerifierLogLevel uint32,
+	tailcallMap *cebpf.Map,
+	perCPURecordsProbeMap *cebpf.Map,
+	progType cebpf.ProgramType,
+	progPrefix string,
 ) error {
 	if err := syncVariablesToMapSpecs(coll); err != nil {
 		return err
@@ -213,10 +254,6 @@ func (c *ProbeContext) LoadProbeUnwinders(
 			return err
 		}
 	}
-	kprobeProgs := c.maps["kprobe_progs"]
-	if kprobeProgs == nil {
-		return fmt.Errorf("kprobe_progs map not available")
-	}
 	perfProgs := c.maps["perf_progs"]
 	if perfProgs == nil {
 		return fmt.Errorf("perf_progs map not available")
@@ -225,13 +262,9 @@ func (c *ProbeContext) LoadProbeUnwinders(
 	if perCPURecords == nil {
 		return fmt.Errorf("per_cpu_records map not available")
 	}
-	perCPURecordsKp := c.maps["per_cpu_records_kp"]
-	if perCPURecordsKp == nil {
-		return fmt.Errorf("per_cpu_records_kp map not available")
-	}
-	return loadProbeUnwinders(coll, ebpfProgs, kprobeProgs, progs,
+	return loadProbeUnwinders(coll, ebpfProgs, tailcallMap, progs,
 		bpfVerifierLogLevel, c.maxConcurrentProgLoads, perfProgs.FD(), perCPURecords.FD(),
-		perCPURecordsKp)
+		perCPURecordsProbeMap, progType, progPrefix)
 }
 
 // CollectTrampolineRef describes what an external probe's eBPF entry program needs
@@ -265,6 +298,9 @@ const (
 	probeUnspec ProbeKind = iota
 	ProbeKProbe
 	ProbePerfEvent
+	// ProbeTracepoint supports BPF_PROG_TYPE_TRACEPOINT programs only
+	// (not raw_tracepoint or fentry).
+	ProbeTracepoint
 )
 
 // RegisterCollectTrampoline prepares and loads the eBPF programs and maps
@@ -285,13 +321,13 @@ func (c *ProbeContext) RegisterCollectTrampoline(meta *samples.TypeMetadata, kin
 		trampolineProgName = "kprobe__external"
 	case ProbePerfEvent:
 		trampolineProgName = "perf_event__external"
+	case ProbeTracepoint:
+		if c.loadTracepointTrampoline == nil {
+			return nil, fmt.Errorf("tracepoint unwinder loader not available")
+		}
+		trampolineProgName = "tracepoint__external"
 	default:
 		return nil, fmt.Errorf("invalid probe kind: %d", kind)
-	}
-
-	originID, err := c.reg.Register(&pm.OriginEntry{Meta: meta})
-	if err != nil {
-		return nil, fmt.Errorf("registering collect trampoline origin: %w", err)
 	}
 
 	coll, err := c.CollectionSpecWith(
@@ -303,38 +339,68 @@ func (c *ProbeContext) RegisterCollectTrampoline(meta *samples.TypeMetadata, kin
 		return nil, err
 	}
 
-	v, ok := coll.Variables[originVarName]
-	if !ok {
-		return nil, fmt.Errorf("variable %q missing after CollectionSpecWith", originVarName)
-	}
-	if err := v.Set(originID); err != nil {
-		return nil, fmt.Errorf("set %s: %w", originVarName, err)
-	}
-
-	mapSpec, ok := coll.Maps[ctxMapName]
-	if !ok {
-		return nil, fmt.Errorf("map %q missing after CollectionSpecWith", ctxMapName)
-	}
-	ctxMap, err := cebpf.NewMap(mapSpec)
-	if err != nil {
-		return nil, fmt.Errorf("creating %s: %w", ctxMapName, err)
-	}
-
-	if err := c.RewriteMaps(coll, map[string]*cebpf.Map{ctxMapName: ctxMap}); err != nil {
-		ctxMap.Close()
-		return nil, err
+	registerOrigin := func() error {
+		originID, err := c.reg.Register(&pm.OriginEntry{Meta: meta})
+		if err != nil {
+			return fmt.Errorf("registering collect trampoline origin: %w", err)
+		}
+		v, ok := coll.Variables[originVarName]
+		if !ok {
+			return fmt.Errorf("variable %q missing after CollectionSpecWith", originVarName)
+		}
+		if err := v.Set(originID); err != nil {
+			return fmt.Errorf("set %s: %w", originVarName, err)
+		}
+		return nil
 	}
 
 	ebpfProgs := make(map[string]*cebpf.Program)
-	if err := c.LoadProbeUnwinders(coll, ebpfProgs, []ProgLoaderHelper{
+	loader := []ProgLoaderHelper{
 		{
 			Name:             trampolineProgName,
 			NoTailCallTarget: true,
 			Enable:           true,
 		},
-	}, 0); err != nil {
-		ctxMap.Close()
-		return nil, err
+	}
+
+	var ctxMap *cebpf.Map
+	if kind == ProbeTracepoint {
+		ctxMap, err = c.loadTracepointTrampoline(coll, ctxMapName, ebpfProgs, loader, registerOrigin)
+		if err != nil {
+			return nil, err
+		}
+	} else {
+		if err := registerOrigin(); err != nil {
+			return nil, err
+		}
+
+		mapSpec, ok := coll.Maps[ctxMapName]
+		if !ok {
+			return nil, fmt.Errorf("map %q missing after CollectionSpecWith", ctxMapName)
+		}
+		ctxMap, err = func() (*cebpf.Map, error) {
+			rlimitMu.Lock()
+			defer rlimitMu.Unlock()
+			restoreRlimit, rerr := rlimit.MaximizeMemlock()
+			if rerr != nil {
+				return nil, fmt.Errorf("failed to adjust rlimit: %v", rerr)
+			}
+			defer restoreRlimit()
+			return cebpf.NewMap(mapSpec)
+		}()
+		if err != nil {
+			return nil, fmt.Errorf("creating %s: %w", ctxMapName, err)
+		}
+
+		if err := c.RewriteMaps(coll, map[string]*cebpf.Map{ctxMapName: ctxMap}); err != nil {
+			ctxMap.Close()
+			return nil, err
+		}
+
+		if err := c.LoadProbeUnwinders(coll, ebpfProgs, loader, c.bpfVerifierLogLevel); err != nil {
+			ctxMap.Close()
+			return nil, err
+		}
 	}
 
 	prog, ok := ebpfProgs[trampolineProgName]
@@ -405,8 +471,10 @@ func (t *Tracer) Enable(ctx context.Context, p Probe) error {
 			t.processManager.RegisterProbeAttacher(a)
 			return nil
 		},
-		KernelSymbolizer:       t.kernelSymbolizer,
-		maxConcurrentProgLoads: t.maxConcurrentProgLoads,
+		KernelSymbolizer:         t.kernelSymbolizer,
+		maxConcurrentProgLoads:   t.maxConcurrentProgLoads,
+		bpfVerifierLogLevel:      t.bpfVerifierLogLevel,
+		loadTracepointTrampoline: t.loadTracepointTrampoline,
 	}
 
 	if err := p.Load(ctx, t.origins, probeCtx); err != nil {

@@ -207,6 +207,21 @@ type Tracer struct {
 	// also when custom probes are loaded via Enable.
 	maxConcurrentProgLoads int
 
+	// bpfVerifierLogLevel is the configured eBPF verifier log level, reused when
+	// lazily loading tracepoint unwinders and trampolines.
+	bpfVerifierLogLevel uint32
+
+	// tailCallProgs holds the unwinder tail-call program descriptors loaded at startup
+	// so lazy tracepoint unwinders can instantiate the same set on demand.
+	tailCallProgs []ProgLoaderHelper
+
+	// tpUnwindMu guards lazy initialization, trampoline loading, and teardown of
+	// tracepoint unwinder maps and programs.
+	tpUnwindMu     sync.Mutex
+	tpUnwindClosed bool
+	tpProgsMap     *cebpf.Map
+	tpProgs        map[string]*cebpf.Program
+
 	// origins is the registry of trace origin IDs and their metadata.
 	origins *pm.OriginRegistry
 
@@ -339,9 +354,10 @@ func NewTracer(ctx context.Context, cfg *Config) (*Tracer, error) {
 	}
 
 	origins := &pm.OriginRegistry{}
+	tailCallProgs := buildTailCallProgs(cfg)
 	var sysConfigVars SysConfigVars
 	// Based on includeTracers we decide later which are loaded into the kernel.
-	ebpfMaps, ebpfProgs, stackdeltaInnerMapSpec, err := initializeMapsAndPrograms(kmod, cfg, origins, &sysConfigVars)
+	ebpfMaps, ebpfProgs, stackdeltaInnerMapSpec, err := initializeMapsAndPrograms(kmod, cfg, origins, tailCallProgs, &sysConfigVars)
 	if err != nil {
 		return nil, fmt.Errorf("failed to load eBPF code: %v", err)
 	}
@@ -396,6 +412,8 @@ func NewTracer(ctx context.Context, cfg *Config) (*Tracer, error) {
 		origins:                origins,
 		sysConfigVars:          sysConfigVars,
 		maxConcurrentProgLoads: cfg.maxConcurrentProgLoads(),
+		bpfVerifierLogLevel:    cfg.BPFVerifierLogLevel,
+		tailCallProgs:          tailCallProgs,
 	}
 	tracer.mmapEventOnce = sync.OnceValue(func() error {
 		return tracer.startMmapEventMonitor(tracer.lifecycleCtx)
@@ -444,6 +462,7 @@ func (t *Tracer) Close() {
 
 	// The monitors may still be calling into the process manager.
 	t.monitorsWG.Wait()
+	t.closeTracepointUnwinders()
 	t.processManager.Close()
 	t.kernelSymbolizer.Close()
 	t.signalDone()
@@ -452,7 +471,7 @@ func (t *Tracer) Close() {
 // initializeMapsAndPrograms loads the definitions for the eBPF maps and programs provided
 // by the embedded elf file and loads these into the kernel.
 func initializeMapsAndPrograms(kmod *kallsyms.Module, cfg *Config, origins *pm.OriginRegistry,
-	sysVars *SysConfigVars,
+	tailCallProgs []ProgLoaderHelper, sysVars *SysConfigVars,
 ) (
 	ebpfMaps map[string]*cebpf.Map, ebpfProgs map[string]*cebpf.Program,
 	stackdeltaInnerMapSpec *cebpf.MapSpec, err error,
@@ -535,22 +554,6 @@ func initializeMapsAndPrograms(kmod *kallsyms.Module, cfg *Config, origins *pm.O
 		}
 	}
 
-	tailCallProgs := []ProgLoaderHelper{
-		{ProgID: uint32(support.ProgUnwindStop), Name: "unwind_stop", Enable: true},
-		{ProgID: uint32(support.ProgUnwindNative), Name: "unwind_native", Enable: true},
-	}
-	for _, l := range cfg.InterpretersConfig.Loaders() {
-		for _, r := range l.Resources() {
-			if r.ProgName != "" {
-				tailCallProgs = append(tailCallProgs, ProgLoaderHelper{
-					ProgID: r.ProgID,
-					Name:   r.ProgName,
-					Enable: true,
-				})
-			}
-		}
-	}
-
 	// The perf and the probe unwinders verify the same program specifications and
 	// the probe unwinders only depend on already loaded maps. Collect the load jobs
 	// of both so that all of them are verified by the kernel concurrently.
@@ -567,7 +570,7 @@ func initializeMapsAndPrograms(kmod *kallsyms.Module, cfg *Config, origins *pm.O
 	// the perf unwinder keeps per_cpu_records.
 	probeJobs, err = probeUnwinderJobs(coll, ebpfMaps["kprobe_progs"], tailCallProgs,
 		ebpfMaps["perf_progs"].FD(), ebpfMaps["per_cpu_records"].FD(),
-		ebpfMaps["per_cpu_records_kp"])
+		ebpfMaps["per_cpu_records_kp"], cebpf.Kprobe, "kprobe")
 	if err != nil {
 		return nil, nil, nil, fmt.Errorf("failed to prepare kprobe eBPF programs: %v", err)
 	}
@@ -945,16 +948,37 @@ func progArrayReferences(perfTailCallMapFD int, insns asm.Instructions) []int {
 	return insNos
 }
 
+// buildTailCallProgs returns the unwinder tail-call program list for cfg.
+func buildTailCallProgs(cfg *Config) []ProgLoaderHelper {
+	progs := []ProgLoaderHelper{
+		{ProgID: uint32(support.ProgUnwindStop), Name: "unwind_stop", Enable: true},
+		{ProgID: uint32(support.ProgUnwindNative), Name: "unwind_native", Enable: true},
+	}
+	for _, l := range cfg.InterpretersConfig.Loaders() {
+		for _, r := range l.Resources() {
+			if r.ProgName != "" {
+				progs = append(progs, ProgLoaderHelper{
+					ProgID: r.ProgID,
+					Name:   r.ProgName,
+					Enable: true,
+				})
+			}
+		}
+	}
+	return progs
+}
+
 // loadProbeUnwinders reuses large parts of perfUnwinderJobs. Unwinder programs
-// live in the type-less "multi" section; the probe path loads kprobe-typed
-// alias copies and adjusts the tail call maps if needed.
+// live in the type-less "multi" section; the probe path loads typed alias
+// copies (progType/progPrefix) and adjusts the tail call maps if needed.
 func loadProbeUnwinders(coll *cebpf.CollectionSpec, ebpfProgs map[string]*cebpf.Program,
 	tailcallMap *cebpf.Map, progs []ProgLoaderHelper,
 	bpfVerifierLogLevel uint32, maxConcurrentLoads int, perfTailCallMapFD int,
-	perCPURecordsFD int, perCPURecordsKprobeMap *cebpf.Map,
+	perCPURecordsFD int, perCPURecordsProbeMap *cebpf.Map,
+	progType cebpf.ProgramType, progPrefix string,
 ) error {
 	jobs, err := probeUnwinderJobs(coll, tailcallMap, progs, perfTailCallMapFD,
-		perCPURecordsFD, perCPURecordsKprobeMap)
+		perCPURecordsFD, perCPURecordsProbeMap, progType, progPrefix)
 	if err != nil {
 		return err
 	}
@@ -965,7 +989,8 @@ func loadProbeUnwinders(coll *cebpf.CollectionSpec, ebpfProgs map[string]*cebpf.
 // jobs. It only prepares the jobs, it does not load anything into the kernel.
 func probeUnwinderJobs(coll *cebpf.CollectionSpec, tailcallMap *cebpf.Map,
 	progs []ProgLoaderHelper, perfTailCallMapFD int,
-	perCPURecordsFD int, perCPURecordsKprobeMap *cebpf.Map,
+	perCPURecordsFD int, perCPURecordsProbeMap *cebpf.Map,
+	progType cebpf.ProgramType, progPrefix string,
 ) ([]progEntry, error) {
 	jobs := make([]progEntry, 0, len(progs))
 	for _, unwindProg := range progs {
@@ -973,7 +998,7 @@ func probeUnwinderJobs(coll *cebpf.CollectionSpec, tailcallMap *cebpf.Map,
 			continue
 		}
 
-		progSpec, err := progSpecForJob(coll, unwindProg, cebpf.Kprobe, "kprobe")
+		progSpec, err := progSpecForJob(coll, unwindProg, progType, progPrefix)
 		if err != nil {
 			return nil, err
 		}
@@ -991,7 +1016,7 @@ func probeUnwinderJobs(coll *cebpf.CollectionSpec, tailcallMap *cebpf.Map,
 			// Repoint per_cpu_records to the probe unwinder's own record map.
 			recInsns := progArrayReferences(perCPURecordsFD, progSpec.Instructions)
 			for _, ins := range recInsns {
-				if err := progSpec.Instructions[ins].AssociateMap(perCPURecordsKprobeMap); err != nil {
+				if err := progSpec.Instructions[ins].AssociateMap(perCPURecordsProbeMap); err != nil {
 					return nil, fmt.Errorf("failed to rewrite per_cpu_records ptr: %v", err)
 				}
 			}
@@ -1006,6 +1031,188 @@ func probeUnwinderJobs(coll *cebpf.CollectionSpec, tailcallMap *cebpf.Map,
 	}
 
 	return jobs, nil
+}
+
+// rlimitMu serializes process-wide memlock rlimit adjustments across concurrent
+// eBPF map creation and program loading paths.
+var rlimitMu sync.Mutex
+
+// ensureTracepointUnwindersLocked lazily allocates tp_progs and loads the
+// tracepoint-typed unwinder tail-call targets, reusing per_cpu_records_kp and
+// the tracer's .rodata.var map. Callers must hold t.tpUnwindMu and rlimitMu
+// with memlock rlimit already raised.
+func (t *Tracer) ensureTracepointUnwindersLocked() (*cebpf.Map, error) {
+	if t.tpProgsMap != nil {
+		return t.tpProgsMap, nil
+	}
+
+	perfProgs := t.ebpfMaps["perf_progs"]
+	perCPURecords := t.ebpfMaps["per_cpu_records"]
+	perCPURecordsKp := t.ebpfMaps["per_cpu_records_kp"]
+	if perfProgs == nil || perCPURecords == nil || perCPURecordsKp == nil {
+		return nil, fmt.Errorf("tracer perf_progs, per_cpu_records, or per_cpu_records_kp map not available")
+	}
+
+	coll, err := support.LoadCollectionSpec()
+	if err != nil {
+		return nil, fmt.Errorf("loading collection spec for tracepoint unwinders: %w", err)
+	}
+
+	filteredProgs := make(map[string]*cebpf.ProgramSpec, len(t.tailCallProgs))
+	for _, p := range t.tailCallProgs {
+		if !p.Enable {
+			continue
+		}
+		spec, ok := coll.Programs[p.Name]
+		if !ok {
+			return nil, fmt.Errorf("tracepoint unwinder program %q not found in collection spec", p.Name)
+		}
+		filteredProgs[p.Name] = spec
+	}
+	coll.Programs = filteredProgs
+
+	tpProgsSpec, ok := coll.Maps["perf_progs"]
+	if !ok {
+		return nil, fmt.Errorf("perf_progs map spec not found")
+	}
+	tpProgsSpec = tpProgsSpec.Copy()
+	tpProgsSpec.Name = "tp_progs"
+
+	tpProgsMap, err := cebpf.NewMap(tpProgsSpec)
+	if err != nil {
+		return nil, fmt.Errorf("creating tp_progs map: %w", err)
+	}
+
+	if !t.sysConfigVars.vma_lookup_enabled {
+		disableVMAHelperCalls(coll)
+	}
+	if err := rewriteMaps(coll, referencedMaps(coll, t.ebpfMaps)); err != nil {
+		_ = tpProgsMap.Close()
+		return nil, fmt.Errorf("rewriting maps for tracepoint unwinders: %w", err)
+	}
+
+	jobs, err := probeUnwinderJobs(coll, tpProgsMap, t.tailCallProgs,
+		perfProgs.FD(), perCPURecords.FD(), perCPURecordsKp, cebpf.TracePoint, "tp")
+	if err != nil {
+		_ = tpProgsMap.Close()
+		return nil, fmt.Errorf("preparing tracepoint unwinders: %w", err)
+	}
+
+	tpProgs := make(map[string]*cebpf.Program, len(jobs))
+	if err := loadProgramsLocked(jobs, t.bpfVerifierLogLevel, t.maxConcurrentProgLoads, tpProgs); err != nil {
+		closeEBPFResources(nil, tpProgs)
+		_ = tpProgsMap.Close()
+		return nil, fmt.Errorf("loading tracepoint unwinders: %w", err)
+	}
+
+	t.tpProgsMap = tpProgsMap
+	t.tpProgs = tpProgs
+	return tpProgsMap, nil
+}
+
+// loadTracepointTrampoline initializes tracepoint unwinders on demand and loads
+// the tracepoint trampoline program while holding tpUnwindMu and rlimitMu,
+// preventing races with Tracer.Close() and concurrent memlock adjustments.
+// registerOrigin is invoked only after tracepoint unwinder initialization succeeds.
+func (t *Tracer) loadTracepointTrampoline(
+	coll *cebpf.CollectionSpec,
+	ctxMapName string,
+	ebpfProgs map[string]*cebpf.Program,
+	loader []ProgLoaderHelper,
+	registerOrigin func() error,
+) (*cebpf.Map, error) {
+	t.tpUnwindMu.Lock()
+	defer t.tpUnwindMu.Unlock()
+
+	if t.tpUnwindClosed || t.lifecycleCtx.Err() != nil {
+		return nil, fmt.Errorf("tracer is closed")
+	}
+
+	rlimitMu.Lock()
+	defer rlimitMu.Unlock()
+
+	restoreRlimit, err := rlimit.MaximizeMemlock()
+	if err != nil {
+		return nil, fmt.Errorf("failed to adjust rlimit: %v", err)
+	}
+	defer restoreRlimit()
+
+	tpProgsMap, err := t.ensureTracepointUnwindersLocked()
+	if err != nil {
+		return nil, err
+	}
+
+	if err := registerOrigin(); err != nil {
+		return nil, err
+	}
+
+	mapSpec, ok := coll.Maps[ctxMapName]
+	if !ok {
+		return nil, fmt.Errorf("map %q missing after CollectionSpecWith", ctxMapName)
+	}
+	ctxMap, err := cebpf.NewMap(mapSpec)
+	if err != nil {
+		return nil, fmt.Errorf("creating %s: %w", ctxMapName, err)
+	}
+
+	if err := rewriteProbeMaps(coll, t.ebpfMaps, map[string]*cebpf.Map{ctxMapName: ctxMap}); err != nil {
+		_ = ctxMap.Close()
+		return nil, err
+	}
+
+	if err := syncVariablesToMapSpecs(coll); err != nil {
+		_ = ctxMap.Close()
+		return nil, err
+	}
+	if rodataSpec, ok := coll.Maps[".rodata.var"]; ok {
+		rodataMap, err := cebpf.NewMap(rodataSpec)
+		if err != nil {
+			_ = ctxMap.Close()
+			return nil, fmt.Errorf("creating .rodata.var: %w", err)
+		}
+		defer rodataMap.Close()
+		if err := rewriteMaps(coll, map[string]*cebpf.Map{".rodata.var": rodataMap}); err != nil {
+			_ = ctxMap.Close()
+			return nil, err
+		}
+	}
+
+	perfProgs := t.ebpfMaps["perf_progs"]
+	perCPURecords := t.ebpfMaps["per_cpu_records"]
+	perCPURecordsKp := t.ebpfMaps["per_cpu_records_kp"]
+	if perfProgs == nil || perCPURecords == nil || perCPURecordsKp == nil {
+		_ = ctxMap.Close()
+		return nil, fmt.Errorf("tracer perf_progs, per_cpu_records, or per_cpu_records_kp map not available")
+	}
+
+	jobs, err := probeUnwinderJobs(coll, tpProgsMap, loader,
+		perfProgs.FD(), perCPURecords.FD(), perCPURecordsKp, cebpf.TracePoint, "tp")
+	if err != nil {
+		_ = ctxMap.Close()
+		return nil, err
+	}
+	if err := loadProgramsLocked(jobs, t.bpfVerifierLogLevel, t.maxConcurrentProgLoads, ebpfProgs); err != nil {
+		_ = ctxMap.Close()
+		return nil, err
+	}
+	return ctxMap, nil
+}
+
+// closeTracepointUnwinders closes any lazily loaded tracepoint unwinder resources
+// and prevents future lazy tracepoint loads.
+func (t *Tracer) closeTracepointUnwinders() {
+	t.tpUnwindMu.Lock()
+	defer t.tpUnwindMu.Unlock()
+
+	t.tpUnwindClosed = true
+	closeEBPFResources(nil, t.tpProgs)
+	t.tpProgs = nil
+	if t.tpProgsMap != nil {
+		if err := t.tpProgsMap.Close(); err != nil {
+			log.Errorf("Failed to close tp_progs: %v", err)
+		}
+		t.tpProgsMap = nil
+	}
 }
 
 // progEntry is an eBPF program to load into the kernel, together with the
@@ -1066,17 +1273,29 @@ func loadPrograms(jobs []progEntry, bpfVerifierLogLevel uint32, maxConcurrentLoa
 		return nil
 	}
 
-	programOptions := cebpf.ProgramOptions{
-		LogLevel: cebpf.LogLevel(bpfVerifierLogLevel),
-	}
-
 	// Raise the memlock rlimit once for all programs. It is a process wide resource
 	// limit, so it must not be modified while other programs are being loaded.
+	rlimitMu.Lock()
+	defer rlimitMu.Unlock()
 	restoreRlimit, err := rlimit.MaximizeMemlock()
 	if err != nil {
 		return fmt.Errorf("failed to adjust rlimit: %v", err)
 	}
 	defer restoreRlimit()
+
+	return loadProgramsLocked(jobs, bpfVerifierLogLevel, maxConcurrentLoads, ebpfProgs)
+}
+
+func loadProgramsLocked(jobs []progEntry, bpfVerifierLogLevel uint32, maxConcurrentLoads int,
+	ebpfProgs map[string]*cebpf.Program,
+) error {
+	if len(jobs) == 0 {
+		return nil
+	}
+
+	programOptions := cebpf.ProgramOptions{
+		LogLevel: cebpf.LogLevel(bpfVerifierLogLevel),
+	}
 
 	// Start the most expensive programs first (longest-processing-time-first
 	// scheduling). Load times are dominated by a few programs -- unwind_python

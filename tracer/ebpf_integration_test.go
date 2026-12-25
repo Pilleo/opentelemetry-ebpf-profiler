@@ -33,6 +33,7 @@ import (
 	"go.opentelemetry.io/ebpf-profiler/metrics"
 	"go.opentelemetry.io/ebpf-profiler/probes/heap"
 	pm "go.opentelemetry.io/ebpf-profiler/processmanager"
+	"go.opentelemetry.io/ebpf-profiler/reporter/samples"
 	"go.opentelemetry.io/ebpf-profiler/rlimit"
 	"go.opentelemetry.io/ebpf-profiler/support"
 	"go.opentelemetry.io/ebpf-profiler/tracer"
@@ -378,6 +379,48 @@ func TestAllTracers(t *testing.T) {
 			}()
 		})
 	}
+}
+
+type tracepointTrampolineTestProbe struct {
+	ref *tracer.CollectTrampolineRef
+}
+
+func (p *tracepointTrampolineTestProbe) Load(_ context.Context, _ tracer.ProbeRegistrar, probeCtx *tracer.ProbeContext) error {
+	meta := &samples.TypeMetadata{
+		SampleTypes:  []samples.SampleType{{Type: "events", Unit: "count"}},
+		AppendValues: samples.AppendFirstContextValue,
+	}
+	ref, err := probeCtx.RegisterCollectTrampoline(meta, tracer.ProbeTracepoint)
+	if err != nil {
+		return err
+	}
+	p.ref = ref
+	return nil
+}
+
+func (p *tracepointTrampolineTestProbe) Unload() error {
+	if p.ref != nil {
+		return p.ref.Close()
+	}
+	return nil
+}
+
+func TestTracepointCollectTrampoline(t *testing.T) {
+	tr, err := tracer.NewTracer(t.Context(), &tracer.Config{
+		Intervals:              &mockIntervals{},
+		InterpretersConfig:     interpreterconfig.AllInterpreters(),
+		SamplesPerSecond:       20,
+		ProbabilisticInterval:  100,
+		ProbabilisticThreshold: 100,
+	})
+	require.NoError(t, err)
+	defer tr.Close()
+
+	probe := &tracepointTrampolineTestProbe{}
+	require.NoError(t, tr.Enable(t.Context(), probe))
+	require.NotNil(t, probe.ref)
+	require.NotNil(t, probe.ref.CtxMap)
+	require.NoError(t, probe.Unload())
 }
 
 func TestPIDNamespaceTranslationRecursive(t *testing.T) {

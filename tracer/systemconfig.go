@@ -489,7 +489,7 @@ func probeVMALookupSupport(cfg *Config) (bool, string) {
 	}
 	defer restoreRlimit()
 
-	progTypes := []cebpf.ProgramType{cebpf.PerfEvent, cebpf.Kprobe}
+	progTypes := []cebpf.ProgramType{cebpf.PerfEvent, cebpf.Kprobe, cebpf.TracePoint}
 	helpers := []asm.BuiltinFunc{asm.FnGetCurrentTaskBtf, asm.FnFindVma}
 	for _, progType := range progTypes {
 		for _, helper := range helpers {
