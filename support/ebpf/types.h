@@ -736,6 +736,11 @@ typedef struct TraceCache {
   u8 frame_data[MAX_FRAME_DATA_SZ];
 } TraceCache;
 
+// GenericParam holds the correlation id reported to Inspektor Gadget via generic_params.
+typedef struct GenericParam {
+  u64 correlation_id;
+} GenericParam;
+
 // Container for unwinding state
 typedef struct UnwindState {
   // CPU register state

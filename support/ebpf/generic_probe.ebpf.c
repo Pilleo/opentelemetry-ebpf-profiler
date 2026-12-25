@@ -9,6 +9,10 @@ BPF_RODATA_VAR(u16, origin_id_probe, 0)
 // value is non-NULL.
 static EBPF_INLINE int probe__generic(struct pt_regs *ctx, const u64 *value)
 {
+  if (value) {
+    set_generic_param(0);
+  }
+
   u32 pid          = 0;
   u32 tid          = 0;
   u64 group_leader = 0;
