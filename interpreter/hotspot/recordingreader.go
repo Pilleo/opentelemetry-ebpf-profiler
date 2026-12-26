@@ -4,6 +4,8 @@
 package hotspot // import "go.opentelemetry.io/ebpf-profiler/interpreter/hotspot"
 
 import (
+	"bytes"
+	"errors"
 	"fmt"
 	"io"
 )
@@ -32,18 +34,28 @@ const maxRecordingReaderBuf = 1 * 1024 * 1024
 func (rr *RecordingReader) ReadByte() (byte, error) {
 	// Readahead to buffer if needed
 	if rr.i >= len(rr.buf) {
-		if len(rr.buf)+rr.chunk > maxRecordingReaderBuf {
+		if len(rr.buf) >= maxRecordingReaderBuf {
 			return 0, fmt.Errorf("recording reader exceeded maximum buffer size of %d bytes",
 				maxRecordingReaderBuf)
 		}
-		buf := make([]byte, len(rr.buf)+rr.chunk)
-		copy(buf, rr.buf)
-		_, err := rr.reader.ReadAt(buf[len(rr.buf):], rr.offs)
-		if err != nil {
+		readLen := min(rr.chunk, maxRecordingReaderBuf-len(rr.buf))
+		oldLen := len(rr.buf)
+		needed := oldLen + readLen
+		if needed > cap(rr.buf) {
+			newCap := min(max(cap(rr.buf)*2, needed), maxRecordingReaderBuf)
+			buf := make([]byte, oldLen, newCap)
+			copy(buf, rr.buf)
+			rr.buf = buf
+		}
+		n, err := rr.reader.ReadAt(rr.buf[oldLen:needed], rr.offs)
+		if err != nil && !(n > 0 && errors.Is(err, io.EOF)) {
 			return 0, err
 		}
-		rr.offs += int64(rr.chunk)
-		rr.buf = buf
+		if n == 0 {
+			return 0, io.ErrUnexpectedEOF
+		}
+		rr.offs += int64(n)
+		rr.buf = rr.buf[:oldLen+n]
 	}
 	// Return byte from buffer
 	b := rr.buf[rr.i]
@@ -51,9 +63,10 @@ func (rr *RecordingReader) ReadByte() (byte, error) {
 	return b, nil
 }
 
-// GetBuffer returns all the data so far as a single slice.
+// GetBuffer returns a tight copy of all data read so far so callers caching
+// line tables do not retain spare doubling capacity.
 func (rr *RecordingReader) GetBuffer() []byte {
-	return rr.buf[0:rr.i]
+	return bytes.Clone(rr.buf[0:rr.i])
 }
 
 // newRecordingReader returns a RecordingReader to read and record data from given start.

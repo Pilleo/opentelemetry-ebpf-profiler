@@ -5,6 +5,7 @@ package hotspot // import "go.opentelemetry.io/ebpf-profiler/interpreter/hotspot
 
 import (
 	"bytes"
+	"errors"
 	"fmt"
 
 	"go.opentelemetry.io/ebpf-profiler/libpf"
@@ -24,12 +25,13 @@ const maxInlinedScopes = 64
 // information from Hotspot class Method, the connected class ConstMethod, and
 // chasing the pointers in the ConstantPool and other dynamic parts.
 type hotspotMethod struct {
-	sourceFileName libpf.String
-	objectID       libpf.FileID
-	methodName     libpf.String
-	bytecodeSize   uint16
-	startLineNo    uint16
-	lineTable      []byte
+	sourceFileName   libpf.String
+	objectID         libpf.FileID
+	methodName       libpf.String
+	bytecodeSize     uint16
+	startLineNo      uint16
+	constMethodCheck uint32
+	lineTable        []byte
 }
 
 // Symbolize generates symbolization information for given hotspot method and
@@ -93,7 +95,11 @@ func (ji *hotspotJITInfo) symbolize(ripDelta int32, ii *hotspotInstance,
 	bestPCDelta := int32(-2)
 	scopeOff := uint32(0)
 	vms := &ii.d.Get().vmStructs
-	for i := uint(0); i < uint(len(ji.scopesPcs)); i += vms.PcDesc.Sizeof {
+	stride := vms.PcDesc.Sizeof
+	if stride < 4 || vms.PcDesc.PcOffset > stride-4 || vms.PcDesc.ScopeDecodeOffset > stride-4 {
+		return errors.New("invalid HotSpot PC descriptor layout")
+	}
+	for i := uint(0); stride <= uint(len(ji.scopesPcs))-i; i += stride {
 		pcDelta := int32(npsr.Uint32(ji.scopesPcs, i+vms.PcDesc.PcOffset))
 		if pcDelta >= bestPCDelta && pcDelta <= ripDelta {
 			bestPCDelta = pcDelta
