@@ -1168,16 +1168,14 @@ static inline EBPF_INLINE bool ptregs_is_usermode(struct pt_regs *regs)
 }
 
 // Extract the usermode pt_regs for current task. Use context given pt_regs
-// if it is usermode regs, or resolve it via struct task_struct.
+// if it is non-NULL and usermode regs, or resolve it via struct task_struct.
 //
 // State registers are not touched (record_acquire already reset it)
 // if something fails. ERR_EMPTY_STACK indicates that the user-mode stack is
 // is not available (e.g. kernel worker thread).
 static inline EBPF_INLINE ErrorCode get_usermode_regs(struct pt_regs *ctx, UnwindState *state)
 {
-  ErrorCode error;
-
-  if (!ptregs_is_usermode(ctx)) {
+  if (!ctx || !ptregs_is_usermode(ctx)) {
     // Use the current task's entry pt_regs
     struct task_struct *task = (struct task_struct *)bpf_get_current_task();
     u64 ptregs_addr          = get_task_pt_regs(task);
@@ -1192,18 +1190,19 @@ static inline EBPF_INLINE ErrorCode get_usermode_regs(struct pt_regs *ctx, Unwin
       // No usermode registers context found.
       return ERR_EMPTY_STACK;
     }
-    error = copy_state_regs(state, &regs, true);
-  } else {
-    // User mode code interrupted, registers are available via the ebpf context.
-    error = copy_state_regs(state, ctx, false);
+    return copy_state_regs(state, &regs, true);
   }
-  return error;
+  // User mode code interrupted, registers are available via the ebpf context.
+  return copy_state_regs(state, ctx, false);
 }
 
 #else // TESTING_COREDUMP
 
 static inline EBPF_INLINE ErrorCode get_usermode_regs(struct pt_regs *ctx, UnwindState *state)
 {
+  if (!ctx) {
+    return ERR_EMPTY_STACK;
+  }
   // Coredumps provide always usermode pt_regs directly.
   return copy_state_regs(state, ctx, false);
 }
@@ -1244,10 +1243,12 @@ prepare_trace(u16 origin, u32 pid, u32 tid, u64 group_leader, u64 trace_timestam
   return record;
 }
 
-// unwind_trace optionally captures kernel frames, then tail-calls into the
-// unwinder for a record set up by prepare_trace.
+// unwind_trace_ctx optionally captures kernel frames, then tail-calls into the
+// unwinder for a record set up by prepare_trace. ctx is the real BPF program
+// context passed to helpers (push_kernel_frames, report_pid, record_tail_call);
+// regs_ctx may be NULL for program types without pt_regs context (tracepoints).
 static inline EBPF_INLINE int
-unwind_trace(struct pt_regs *ctx, PerCPURecord *record, bool kernel_frames)
+unwind_trace_ctx(void *ctx, struct pt_regs *regs_ctx, PerCPURecord *record, bool kernel_frames)
 {
   Trace *trace = &record->trace;
   u32 pid      = trace->pid;
@@ -1270,7 +1271,7 @@ unwind_trace(struct pt_regs *ctx, PerCPURecord *record, bool kernel_frames)
   }
 
   // Recursive unwind frames
-  error = get_usermode_regs(ctx, &record->state);
+  error = get_usermode_regs(regs_ctx, &record->state);
   if (error) {
     if (error == ERR_EMPTY_STACK) {
       error = ERR_OK;
@@ -1296,6 +1297,14 @@ unwind_trace(struct pt_regs *ctx, PerCPURecord *record, bool kernel_frames)
 exit:
   record->state.unwind_error = error;
   return record_tail_call(record, ctx, unwinder);
+}
+
+// unwind_trace optionally captures kernel frames, then tail-calls into the
+// unwinder for a record set up by prepare_trace.
+static inline EBPF_INLINE int
+unwind_trace(struct pt_regs *ctx, PerCPURecord *record, bool kernel_frames)
+{
+  return unwind_trace_ctx(ctx, ctx, record, kernel_frames);
 }
 
 // collect_trace captures a trace without context values, including kernel

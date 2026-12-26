@@ -7,11 +7,14 @@ import (
 	"context"
 	"testing"
 
+	cebpf "github.com/cilium/ebpf"
+	"github.com/cilium/ebpf/asm"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 
 	pm "go.opentelemetry.io/ebpf-profiler/processmanager"
 	"go.opentelemetry.io/ebpf-profiler/reporter/samples"
+	"go.opentelemetry.io/ebpf-profiler/support"
 )
 
 func TestParseProbe(t *testing.T) {
@@ -154,4 +157,74 @@ func TestEnableRegistersSnapshotSource(t *testing.T) {
 	profiles := tracer.ProduceSnapshots()
 	require.Len(t, profiles, 1)
 	assert.Same(t, profileType, profiles[0].ProfileType)
+}
+
+type fakeFDer int
+
+func (f fakeFDer) FD() int { return int(f) }
+
+func TestProbeUnwinderJobsTracepoint(t *testing.T) {
+	coll, err := support.LoadCollectionSpec()
+	require.NoError(t, err)
+
+	tpSpec, ok := coll.Programs["tracepoint__external"]
+	require.True(t, ok, "embedded ELF must contain tracepoint__external")
+	assert.Equal(t, cebpf.TracePoint, tpSpec.Type)
+	assert.Equal(t, "tracepoint/external", tpSpec.SectionName)
+
+	// Verify real support CollectionSpec prepares tracepoint-typed jobs.
+	progs := []ProgLoaderHelper{
+		{ProgID: uint32(support.ProgUnwindStop), Name: "unwind_stop", Enable: true},
+		{Name: "tracepoint__external", NoTailCallTarget: true, Enable: true},
+	}
+	jobs, err := probeUnwinderJobs(coll, nil, progs, 10, 20, nil, 50, nil, cebpf.TracePoint, "tp")
+	require.NoError(t, err)
+	require.Len(t, jobs, 2)
+
+	assert.Equal(t, cebpf.TracePoint, jobs[0].progSpec.Type)
+	assert.Equal(t, "tp_unwind_stop", jobs[0].progSpec.Name)
+	assert.False(t, jobs[0].noTailCallTarget)
+
+	assert.Equal(t, cebpf.TracePoint, jobs[1].progSpec.Type)
+	assert.Equal(t, "tracepoint__external", jobs[1].progSpec.Name)
+	assert.True(t, jobs[1].noTailCallTarget)
+
+	// Verify asm.LoadMapPtr FD matching used to rewrite perf_progs -> tp_progs,
+	// per_cpu_records -> per_cpu_records_kp, and trace_cache_tmp -> trace_cache_tmp_kp.
+	const (
+		perfProgsFD     = 10
+		perCPURecordsFD = 20
+		tpProgsFD       = 30
+		perCPURecordsKp = 40
+		traceCacheTmpFD = 50
+		traceCacheKpFD  = 60
+	)
+	loadPerf := asm.LoadMapPtr(asm.R2, perfProgsFD)
+	require.NoError(t, loadPerf.AssociateMap(fakeFDer(perfProgsFD)))
+	loadRec := asm.LoadMapPtr(asm.R3, perCPURecordsFD)
+	require.NoError(t, loadRec.AssociateMap(fakeFDer(perCPURecordsFD)))
+	loadCache := asm.LoadMapPtr(asm.R4, traceCacheTmpFD)
+	require.NoError(t, loadCache.AssociateMap(fakeFDer(traceCacheTmpFD)))
+	insns := asm.Instructions{loadPerf, loadRec, loadCache, asm.Return()}
+
+	perfRefs := progArrayReferences(perfProgsFD, insns)
+	require.Equal(t, []int{0}, perfRefs)
+	for _, idx := range perfRefs {
+		require.NoError(t, insns[idx].AssociateMap(fakeFDer(tpProgsFD)))
+	}
+	assert.Equal(t, tpProgsFD, insns[0].Map().FD())
+
+	recRefs := progArrayReferences(perCPURecordsFD, insns)
+	require.Equal(t, []int{1}, recRefs)
+	for _, idx := range recRefs {
+		require.NoError(t, insns[idx].AssociateMap(fakeFDer(perCPURecordsKp)))
+	}
+	assert.Equal(t, perCPURecordsKp, insns[1].Map().FD())
+
+	cacheRefs := progArrayReferences(traceCacheTmpFD, insns)
+	require.Equal(t, []int{2}, cacheRefs)
+	for _, idx := range cacheRefs {
+		require.NoError(t, insns[idx].AssociateMap(fakeFDer(traceCacheKpFD)))
+	}
+	assert.Equal(t, traceCacheKpFD, insns[2].Map().FD())
 }
