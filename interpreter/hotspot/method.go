@@ -155,7 +155,11 @@ func (ji *hotspotJITInfo) symbolize(ripDelta int32, ii *hotspotInstance,
 		}
 
 		if methodIdx != 0 {
-			methodPtr := npsr.Ptr(ji.metadata, 8*uint(methodIdx-1))
+			off := 8 * uint(methodIdx-1)
+			if off+8 > uint(len(ji.metadata)) {
+				return fmt.Errorf("scope method index %d out of metadata bounds (%d bytes)", methodIdx, len(ji.metadata))
+			}
+			methodPtr := npsr.Ptr(ji.metadata, off)
 			method, err := ii.getMethod(methodPtr, 0)
 			if err != nil {
 				return err

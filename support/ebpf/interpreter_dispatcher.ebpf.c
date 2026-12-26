@@ -541,7 +541,9 @@ static EBPF_INLINE TraceCache *dedup_trace(Trace *trace, bool *send)
   if (!key || !zero) {
     return NULL;
   }
-  bpf_probe_read_kernel(key, sizeof(*key), zero);
+  if (bpf_probe_read_kernel(key, sizeof(*key), zero) < 0) {
+    return NULL;
+  }
   key->pid = trace->pid;
   key->tid = trace->tid;
 
@@ -553,7 +555,9 @@ static EBPF_INLINE TraceCache *dedup_trace(Trace *trace, bool *send)
   if (len > sizeof(key->frame_data)) {
     len = sizeof(key->frame_data);
   }
-  bpf_probe_read_kernel(key->frame_data, len, &trace->variable_data[sizeof(u64)]);
+  if (len > 0 && bpf_probe_read_kernel(key->frame_data, len, &trace->variable_data[sizeof(u64)]) < 0) {
+    return NULL;
+  }
 
   u64 *ctx_id = (u64 *)trace->variable_data;
   if (*ctx_id == 0) {

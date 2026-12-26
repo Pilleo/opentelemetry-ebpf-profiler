@@ -382,6 +382,9 @@ func (d *hotspotInstance) getMethod(addr libpf.Address, addrCheck uint32) (*hots
 				startLine = curLine
 			}
 			err = dec.decodeLineTableEntry(&curBci, &curLine)
+			if err != nil {
+				break
+			}
 
 			// The BCI and line numbers are read from the target memory in the custom
 			// format, but the .class file LineNumberTable is big-endian encoded
@@ -398,10 +401,12 @@ func (d *hotspotInstance) getMethod(addr libpf.Address, addrCheck uint32) (*hots
 			_, _ = h.Write(pcLineEntry[:])
 		}
 
-		// If EOF encountered, the table was processed successfully.
-		if err == io.EOF {
-			lineTable = r.GetBuffer()
+		// Fail closed on non-EOF decode/read errors instead of caching a nil
+		// lineTable with an incomplete objectID hash.
+		if err != nil && !errors.Is(err, io.EOF) {
+			return nil, fmt.Errorf("failed to decode line number table: %w", err)
 		}
+		lineTable = r.GetBuffer()
 	}
 	if startLine == ^uint32(0) {
 		startLine = 0
